@@ -745,6 +745,8 @@ impl Spawner {
             dataflow_id.as_bytes(),
         ));
         let cancel = CancellationToken::new();
+        // Cluster execution uses synchronous ports by default and validates
+        // stage widths against the topology; keep its cancellation token.
         let options = SpawnOptions::new().cancellation_token(cancel.clone());
 
         // spawn_cluster calls block_on() internally for the handshake,
@@ -776,7 +778,7 @@ impl Spawner {
         .unwrap_or_else(|e| {
             Err(instancy::error::RuntimeError::SpawnFailed {
                 context: format!("spawn_blocking join: {e}"),
-                source: None,
+                source: Some(std::io::Error::other(e)),
             }
             .into())
         });
@@ -792,22 +794,31 @@ impl Spawner {
         let num_local_workers = cluster_handle.num_local_workers();
         let first_worker = cluster_handle.local_worker_range().0;
 
-        // Extract I/O handles based on dataflow type. Every drain thread holds
-        // a clone of `drained_tx`, so `drained_rx` closes once they have all ended.
+        // Each drain reports its result before dropping its sender, so the
+        // completion event follows every drain and includes any drain failure.
         let (input_names, output_name) = dataflows::port_names(&dataflow_type);
-        let (drained_tx, mut drained_rx) = mpsc::channel::<()>(1);
+        let (drained_tx, mut drained_rx) =
+            mpsc::unbounded_channel::<std::result::Result<(), String>>();
         let mut inputs = InputSenders::new();
         let mut outputs = HashMap::new();
         for local_idx in 0..num_local_workers {
             for port in &input_names {
-                if let Some(sender) =
-                    extract_input_sender(&dataflow_type, &mut cluster_handle, local_idx, port)
-                {
-                    inputs.insert((local_idx, port.clone()), sender);
-                }
+                let sender = match extract_input_sender(
+                    &dataflow_type,
+                    &mut cluster_handle,
+                    local_idx,
+                    port,
+                ) {
+                    Ok(sender) => sender,
+                    Err(message) => {
+                        cluster_handle.cancel();
+                        return NodeResponse::Error { message };
+                    }
+                };
+                inputs.insert((local_idx, port.clone()), sender);
             }
             let buffer = OutputBuffer::default();
-            if start_output_drain(
+            match start_output_drain(
                 &dataflow_type,
                 &mut cluster_handle,
                 local_idx,
@@ -815,7 +826,13 @@ impl Spawner {
                 Arc::clone(&buffer),
                 drained_tx.clone(),
             ) {
-                outputs.insert((local_idx, output_name.clone()), buffer);
+                Ok(()) => {
+                    outputs.insert((local_idx, output_name.clone()), buffer);
+                }
+                Err(message) => {
+                    cluster_handle.cancel();
+                    return NodeResponse::Error { message };
+                }
             }
         }
         drop(drained_tx);
@@ -840,11 +857,24 @@ impl Spawner {
             };
             // Wait for every output to be drained, so a collect after the
             // event sees all of it.
-            while drained_rx.recv().await.is_some() {}
-            let (success, error) = match result {
+            let mut drain_failures = Vec::new();
+            while let Some(drained) = drained_rx.recv().await {
+                if let Err(message) = drained {
+                    drain_failures.push(message);
+                }
+            }
+            let (mut success, mut error) = match result {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
             };
+            if !drain_failures.is_empty() {
+                success = false;
+                let drain_error = drain_failures.join("; ");
+                error = Some(match error {
+                    Some(error) => format!("{error}; {drain_error}"),
+                    None => drain_error,
+                });
+            }
             let _ = events.send(NodeEvent::DataflowCompleted {
                 dataflow_id: completed_id,
                 success,
@@ -872,23 +902,19 @@ fn extract_input_sender(
     handle: &mut ClusterSpawnedDataflow<u64>,
     local_idx: usize,
     port: &str,
-) -> Option<Box<dyn Any + Send>> {
-    match dataflow_type {
+) -> std::result::Result<Box<dyn Any + Send>, String> {
+    let result = match dataflow_type {
         DataflowType::PassThrough => handle
             .take_input::<Vec<u8>>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn Any + Send>),
         DataflowType::ExchangeRoundTrip => handle
             .take_input::<(u64, String)>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn Any + Send>),
         DataflowType::MultiEpochExchange | DataflowType::IterativeFilter => handle
             .take_input::<(u64, i64)>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn Any + Send>),
         DataflowType::DistributedWordCount => handle
             .take_input::<String>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn Any + Send>),
         DataflowType::StagedFanOutFanIn { .. }
         | DataflowType::FilterAggregate { .. }
@@ -896,26 +922,24 @@ fn extract_input_sender(
         | DataflowType::DelayedAggregation { .. }
         | DataflowType::IterativeExchange { .. } => handle
             .take_input::<i64>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn Any + Send>),
         DataflowType::DistributedJoin => {
             if port == "left" {
                 handle
                     .take_input::<(u64, String)>(local_idx, port)
-                    .ok()
                     .map(|s| Box::new(s) as Box<dyn Any + Send>)
             } else {
                 handle
                     .take_input::<(u64, i64)>(local_idx, port)
-                    .ok()
                     .map(|s| Box::new(s) as Box<dyn Any + Send>)
             }
         }
-    }
+    };
+    result.map_err(|e| format!("extract input worker {local_idx} port '{port}': {e}"))
 }
 
 /// Take a local worker's output receiver and drain it on its own thread into
-/// `buffer`. Returns `false` if the worker has no such output.
+/// `buffer`. Return an error if the worker has no such output.
 /// Types MUST match those declared in dataflows::build_* functions.
 fn start_output_drain(
     dataflow_type: &DataflowType,
@@ -923,8 +947,8 @@ fn start_output_drain(
     local_idx: usize,
     port: &str,
     buffer: OutputBuffer,
-    drained: mpsc::Sender<()>,
-) -> bool {
+    drained: mpsc::UnboundedSender<std::result::Result<(), String>>,
+) -> std::result::Result<(), String> {
     match dataflow_type {
         DataflowType::PassThrough => {
             drain_output::<Vec<u8>>(handle, local_idx, port, buffer, drained)
@@ -959,21 +983,27 @@ fn drain_output<D: Serialize + Send + 'static>(
     local_idx: usize,
     port: &str,
     buffer: OutputBuffer,
-    drained: mpsc::Sender<()>,
-) -> bool {
-    let Ok(receiver) = handle.take_output::<D>(local_idx, port) else {
-        return false;
-    };
+    drained: mpsc::UnboundedSender<std::result::Result<(), String>>,
+) -> std::result::Result<(), String> {
+    let receiver = handle
+        .take_output::<D>(local_idx, port)
+        .map_err(|e| format!("extract output worker {local_idx} port '{port}': {e}"))?;
+    let label = format!("worker {local_idx} port '{port}'");
     std::thread::spawn(move || {
-        let _drained = drained;
-        while let Some(event) = receiver.recv() {
-            if let OutputEvent::Data { time, data } = event {
-                let bytes = bincode::serialize(&data).expect("failed to serialize an output batch");
-                buffer.lock().unwrap().push((time, bytes));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while let Some(event) = receiver.recv() {
+                if let OutputEvent::Data { time, data } = event {
+                    let bytes = bincode::serialize(&data)
+                        .map_err(|e| format!("serialize output {label}: {e}"))?;
+                    buffer.lock().unwrap().push((time, bytes));
+                }
             }
-        }
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(format!("output collector {label} panicked")));
+        let _ = drained.send(result);
     });
-    true
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

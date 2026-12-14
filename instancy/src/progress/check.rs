@@ -496,10 +496,10 @@ fn expecting() -> bool {
     EXPECTING.with(|e| e.get() > 0)
 }
 
-/// While it is alive, violations recorded on this thread never panic (they
-/// are still recorded): for a test that provokes violations on purpose and
-/// checks them in the log, in a process whose mode is [`Mode::Panic`]. In
-/// that mode the thread whose hook finds a violation records it.
+/// While it is alive, hooks on this thread record violations without
+/// panicking, even if another thread applies their queued events. This is
+/// for a test that provokes violations on purpose and checks them in the
+/// log, in a process whose mode is [`Mode::Panic`].
 #[doc(hidden)]
 pub struct ExpectViolations(std::marker::PhantomData<*const ()>);
 
@@ -513,6 +513,20 @@ pub fn expect_violations() -> ExpectViolations {
 impl Drop for ExpectViolations {
     fn drop(&mut self) {
         EXPECTING.with(|e| e.set(e.get() - 1));
+    }
+}
+
+struct EventExpectation(usize);
+
+impl EventExpectation {
+    fn new(expected: bool) -> Self {
+        Self(EXPECTING.with(|value| value.replace(usize::from(expected))))
+    }
+}
+
+impl Drop for EventExpectation {
+    fn drop(&mut self) {
+        EXPECTING.with(|value| value.set(self.0));
     }
 }
 
@@ -1162,7 +1176,7 @@ struct State<T: Timestamp> {
     /// Operator names, for violation locations.
     names: HashMap<usize, String>,
     /// An empty event buffer, handed back to the queue (see `Oracle::sync`).
-    spare: Vec<Event<T>>,
+    spare: Vec<QueuedEvent<T>>,
     stats: OracleStats,
 }
 
@@ -1286,8 +1300,13 @@ fn site_name(names: &HashMap<usize, String>, ((op, port), output): Site) -> Stri
 pub(crate) struct Oracle<T: Timestamp> {
     id: Option<DataflowId>,
     total_workers: usize,
-    queue: Mutex<Vec<Event<T>>>,
+    queue: Mutex<Vec<QueuedEvent<T>>>,
     state: Mutex<State<T>>,
+}
+
+struct QueuedEvent<T: Timestamp> {
+    event: Event<T>,
+    expected: bool,
 }
 
 /// One hook call, queued for the background thread (see [`Oracle`]).
@@ -1494,6 +1513,10 @@ impl<T: Timestamp> Oracle<T> {
 
     /// Queue an event (see [`Oracle`]).
     fn enqueue(&self, event: Event<T>) {
+        let event = QueuedEvent {
+            event,
+            expected: expecting(),
+        };
         let full = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             queue.push(event);
@@ -1525,11 +1548,14 @@ impl<T: Timestamp> Oracle<T> {
                 };
             }
             let mut found = Vec::new();
-            for event in events.drain(..) {
-                self.apply(&mut state, event, &mut found);
+            for queued in events.drain(..) {
+                // Log readers can drain another thread's queue. Its hook's
+                // expectation, not the reader's, governs whether to panic.
+                let _expectation = EventExpectation::new(queued.expected);
+                self.apply(&mut state, queued.event, &mut found);
+                self.emit_locked(&mut state, std::mem::take(&mut found));
             }
             state.spare = events;
-            self.emit_locked(&mut state, found);
         }
     }
 
@@ -2779,6 +2805,69 @@ impl<S: Timestamp, D, M> Default for PendingOutput<S, D, M> {
 }
 
 #[cfg(test)]
+mod expectation_tests {
+    use super::{Antichain, Mode, Oracle, Store, expect_violations, mode, violations_for};
+    use crate::dataflow::id::DataflowId;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn oracle_with_frontier() -> (DataflowId, Arc<Oracle<u64>>) {
+        let id = DataflowId::new();
+        let oracle = Arc::new(Oracle::<u64>::new(Some(id), 1));
+        oracle.register_worker(0);
+        let view = oracle.attach_view(0, "test");
+        oracle.publish(view, [((1, 0), Antichain::from_elem(1))], []);
+        (id, oracle)
+    }
+
+    fn queue_violation_from_producer(oracle: &Arc<Oracle<u64>>, expected: bool) {
+        let state = oracle.lock();
+        let producer = std::thread::spawn({
+            let oracle = oracle.clone();
+            move || {
+                let _expected = expected.then(expect_violations);
+                oracle.count(Store::Channel, (1, 0), None, &0, 1, 0);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let queued = loop {
+            let mut queue = oracle.queue.lock().unwrap();
+            if !queue.is_empty() {
+                break std::mem::take(&mut *queue);
+            }
+            drop(queue);
+            assert!(
+                Instant::now() < deadline,
+                "producer did not enqueue its hook"
+            );
+            std::thread::yield_now();
+        };
+        drop(state);
+        producer.join().unwrap();
+
+        oracle.queue.lock().unwrap().extend(queued);
+    }
+
+    #[test]
+    fn queued_violation_keeps_its_producers_expectation() {
+        let (id, oracle) = oracle_with_frontier();
+        queue_violation_from_producer(&oracle, true);
+        oracle.drain();
+        assert_eq!(violations_for(id).len(), 1);
+    }
+
+    #[test]
+    fn log_readers_expectation_does_not_hide_an_unexpected_violation() {
+        let (id, oracle) = oracle_with_frontier();
+        queue_violation_from_producer(&oracle, false);
+        let _reader = expect_violations();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| oracle.drain()));
+        assert_eq!(result.is_err(), mode() == Mode::Panic);
+        assert_eq!(violations_for(id).len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3278,13 +3367,16 @@ mod tests {
         let seq = oracle.lock().stats.seq;
         // Queued as in report mode, and left for the drop: a record leaving
         // a store it never entered.
-        oracle.queue.lock().unwrap().push(Event::Count {
-            store: Store::Channel,
-            loc: (2, 0),
-            owner: None,
-            time: 0,
-            diff: -1,
-            worker: 0,
+        oracle.queue.lock().unwrap().push(QueuedEvent {
+            event: Event::Count {
+                store: Store::Channel,
+                loc: (2, 0),
+                owner: None,
+                time: 0,
+                diff: -1,
+                worker: 0,
+            },
+            expected: false,
         });
         let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(oracle)));
         let payload = dropped.expect_err("the drop panics on the violation");

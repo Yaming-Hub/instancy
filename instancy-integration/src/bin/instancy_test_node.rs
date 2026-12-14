@@ -53,7 +53,7 @@ struct Outgoing {
 /// close its end of the control connection before it exits anyway.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(

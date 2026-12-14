@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,9 @@ use crate::peer_link::prefix_node_set;
 use crate::protocol::*;
 use crate::relay::Relay;
 use crate::workloads::Workload;
+
+/// Timeout for waiting on node responses (prevents hung CI on wedged nodes).
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long any wait for a dataflow's outcome may take before it counts as a hang.
 pub const OUTCOME_DEADLINE: Duration = Duration::from_secs(30);
@@ -101,6 +104,8 @@ pub struct TestCoordinator {
     started: BTreeSet<String>,
     /// Node ID → child process.
     processes: HashMap<String, Child>,
+    /// Binary used for both initial launches and restarts.
+    binary_path: PathBuf,
     /// Node ID → control connection, for every node not killed.
     links: HashMap<String, ControlLink>,
     /// Node ID → what has been read from the node's current process. Kept
@@ -405,12 +410,21 @@ impl TestCoordinator {
     ///
     /// Each node connects back to the coordinator's control listener.
     pub async fn start(node_ids: &[&str], worker_threads: usize) -> Self {
+        Self::start_with_binary(&Self::node_binary(), node_ids, worker_threads).await
+    }
+
+    /// Start a coordinator using an explicitly supplied node binary.
+    pub async fn start_with_binary(
+        binary_path: &Path,
+        node_ids: &[&str],
+        worker_threads: usize,
+    ) -> Self {
         let nodes: Vec<(&str, usize)> = node_ids
             .iter()
             .copied()
             .map(|node_id| (node_id, worker_threads))
             .collect();
-        Self::start_asymmetric(&nodes).await
+        Self::start_asymmetric_with_binary(binary_path, &nodes).await
     }
 
     /// Start node processes with per-node worker thread counts.
@@ -418,6 +432,12 @@ impl TestCoordinator {
     /// `nodes` is a slice of `(node_id, worker_threads)` pairs, allowing
     /// asymmetric configurations (e.g., node-a with 4 threads, node-b with 1).
     pub async fn start_asymmetric(nodes: &[(&str, usize)]) -> Self {
+        Self::start_asymmetric_with_binary(&Self::node_binary(), nodes).await
+    }
+
+    /// Start node processes with per-node worker counts using the supplied binary.
+    pub async fn start_asymmetric_with_binary(binary_path: &Path, nodes: &[(&str, usize)]) -> Self {
+        assert!(!nodes.is_empty(), "at least one node is required");
         // Bind the coordinator's control listener
         let control_listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -428,6 +448,7 @@ impl TestCoordinator {
         let mut coord = Self {
             started: BTreeSet::new(),
             processes: HashMap::new(),
+            binary_path: binary_path.to_owned(),
             links: HashMap::new(),
             nodes: BTreeMap::new(),
             changes: watch::channel(()).0,
@@ -438,6 +459,10 @@ impl TestCoordinator {
         };
 
         for &(node_id, worker_threads) in nodes {
+            assert!(
+                !coord.processes.contains_key(node_id),
+                "duplicate node {node_id}"
+            );
             coord.launch(node_id, worker_threads);
         }
         coord.accept_nodes(nodes.len()).await;
@@ -451,7 +476,7 @@ impl TestCoordinator {
             .control_listener
             .local_addr()
             .expect("the control listener has an address");
-        let mut child = Command::new(Self::node_binary())
+        let mut child = Command::new(&self.binary_path)
             .args([
                 "--node-id",
                 node_id,
@@ -460,6 +485,7 @@ impl TestCoordinator {
                 "--worker-threads",
                 &worker_threads.to_string(),
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -495,11 +521,16 @@ impl TestCoordinator {
 
             // First message from node is a handshake announcing its node_id.
             // Convention: node sends Response(Error { message: "<node_id>" }).
-            let envelope = read_envelope(&mut reader)
+            let envelope = timeout(WAIT_TIMEOUT, read_envelope(&mut reader))
                 .await
+                .expect("timeout reading node announcement")
                 .expect("failed to read node announcement")
                 .expect("node closed connection before announcement");
 
+            assert_eq!(
+                envelope.request_id, 0,
+                "invalid node announcement request id"
+            );
             let node_id = match envelope.kind {
                 MessageKind::Response(NodeResponse::Error { message }) => message,
                 other => panic!("unexpected first message from node: {other:?}"),
@@ -564,20 +595,52 @@ impl TestCoordinator {
             control.pending.insert(request_id, reply);
         }
 
-        let written = match self.links.get_mut(node_id) {
-            Some(link) => write_envelope(&mut link.writer, &command_envelope(request_id, cmd))
-                .await
-                .is_ok(),
-            None => false,
+        let error = match self.links.get_mut(node_id) {
+            Some(link) => match timeout(
+                WAIT_TIMEOUT,
+                write_envelope(&mut link.writer, &command_envelope(request_id, cmd)),
+            )
+            .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("failed to send to {node_id}: {e}")),
+                Err(_) => Some(format!("timeout sending command to {node_id}")),
+            },
+            None => Some(format!("node {node_id} closed its control connection")),
         };
-        if !written {
-            // The connection is gone, though its reader may not have seen it end yet.
+        if let Some(message) = error {
             let reply = node.control.lock().unwrap().pending.remove(&request_id);
             if let Some(reply) = reply {
-                let _ = reply.send(node.closed_error(None));
+                let _ = reply.send(NodeResponse::Error {
+                    message: format!("{message}; diagnostics:\n{}", node.log()),
+                });
             }
+            // A timed-out write may have sent only part of an envelope.
+            if let Some(link) = self.links.remove(node_id) {
+                drop(link.writer);
+                link.reader.abort();
+            }
+            node.close(None);
+            self.changes.send_replace(());
         }
         response
+    }
+
+    async fn recv_response_with_timeout(
+        &self,
+        node_id: &str,
+        response: oneshot::Receiver<NodeResponse>,
+        limit: Duration,
+    ) -> NodeResponse {
+        match timeout(limit, recv(response)).await {
+            Ok(response) => response,
+            Err(_) => NodeResponse::Error {
+                message: format!(
+                    "timeout waiting for response from {node_id} ({limit:?}); diagnostics:\n{}",
+                    self.node_log(node_id)
+                ),
+            },
+        }
     }
 
     /// Send a command to a specific node and wait for its response. After
@@ -586,7 +649,9 @@ impl TestCoordinator {
     pub async fn send_command(&mut self, node_id: &str, cmd: NodeCommand) -> NodeResponse {
         let shutdown = matches!(cmd, NodeCommand::Shutdown);
         let response = self.send_command_fire(node_id, cmd).await;
-        let response = recv(response).await;
+        let response = self
+            .recv_response_with_timeout(node_id, response, WAIT_TIMEOUT)
+            .await;
         if shutdown {
             self.close_control(node_id).await;
         }
@@ -905,7 +970,10 @@ impl TestCoordinator {
         }
         let mut cancelled = BTreeMap::new();
         for (member, response) in responses {
-            match recv(response).await {
+            match self
+                .recv_response_with_timeout(&member, response, WAIT_TIMEOUT)
+                .await
+            {
                 NodeResponse::NodeLeaveReported { cancelled: count } => {
                     cancelled.insert(member, count);
                 }
@@ -928,7 +996,10 @@ impl TestCoordinator {
         }
         let mut was_left = BTreeMap::new();
         for (member, response) in responses {
-            match recv(response).await {
+            match self
+                .recv_response_with_timeout(&member, response, WAIT_TIMEOUT)
+                .await
+            {
                 NodeResponse::NodeJoinReported { was_left: left } => {
                     was_left.insert(member, left);
                 }
@@ -1017,7 +1088,10 @@ impl TestCoordinator {
         }
         let mut listen_addrs: HashMap<String, SocketAddr> = HashMap::new();
         for (node_id, response) in node_ids.iter().zip(responses) {
-            match recv(response).await {
+            match self
+                .recv_response_with_timeout(node_id, response, WAIT_TIMEOUT)
+                .await
+            {
                 NodeResponse::ListenerReady { listen_addr, .. } => {
                     listen_addrs.insert(node_id.clone(), listen_addr);
                 }
@@ -1047,7 +1121,10 @@ impl TestCoordinator {
             responses.push(self.send_command_fire(node_id, cmd).await);
         }
         for (node_id, response) in node_ids.iter().zip(responses) {
-            match recv(response).await {
+            match self
+                .recv_response_with_timeout(node_id, response, WAIT_TIMEOUT)
+                .await
+            {
                 NodeResponse::PeersConnected { .. } => {}
                 NodeResponse::Error { message } => {
                     panic!("ConnectPeers failed on {node_id}: {message}");
@@ -1069,7 +1146,10 @@ impl TestCoordinator {
         }
         let mut worker_counts = HashMap::new();
         for (node_id, response) in node_ids.iter().zip(responses) {
-            match recv(response).await {
+            match self
+                .recv_response_with_timeout(node_id, response, WAIT_TIMEOUT)
+                .await
+            {
                 NodeResponse::DataflowSpawned {
                     num_local_workers, ..
                 } => {
@@ -1161,7 +1241,10 @@ impl TestCoordinator {
             responses.push(self.send_command_fire(node_id, cmd).await);
         }
         for (node_id, response) in node_ids.iter().zip(responses) {
-            match recv(response).await {
+            match self
+                .recv_response_with_timeout(node_id, response, WAIT_TIMEOUT)
+                .await
+            {
                 NodeResponse::InputsClosed => {}
                 NodeResponse::Error { message } => {
                     panic!("CloseInputs failed on {node_id}: {message}");
@@ -1198,7 +1281,9 @@ impl TestCoordinator {
             responses.push(self.send_command_fire(node_id, cmd).await);
         }
         for (node_id, response) in node_ids.iter().zip(responses) {
-            let resp = recv(response).await;
+            let resp = self
+                .recv_response_with_timeout(node_id, response, WAIT_TIMEOUT)
+                .await;
             match resp {
                 NodeResponse::Error { ref message }
                     if message.to_lowercase().contains("cancel") =>
@@ -1424,9 +1509,36 @@ impl TestCoordinator {
 
 impl Drop for TestCoordinator {
     fn drop(&mut self) {
-        // Kill all child processes on drop (even on panic)
-        for child in self.processes.values_mut() {
-            let _ = child.start_kill();
+        // Kill every child first, then bound the synchronous reap on drop.
+        for (id, child) in &mut self.processes {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if let Err(e) = child.start_kill() {
+                        eprintln!("failed to kill node {id}: {e}");
+                    }
+                }
+                Err(e) => eprintln!("failed to query node {id}: {e}"),
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for (id, child) in &mut self.processes {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        eprintln!("timeout reaping node {id}");
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("failed to reap node {id}: {e}");
+                        break;
+                    }
+                }
+            }
         }
         if std::thread::panicking() {
             for (node_id, node) in &self.nodes {
@@ -1452,4 +1564,145 @@ fn panic_on_failures(results: BTreeMap<String, Result<(), InputFailure>>) {
         .filter_map(|result| result.err().map(|failure| failure.to_string()))
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    async fn control_pair(node_id: &str) -> (TestCoordinator, TcpStream) {
+        let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(control_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = control_listener.accept().await.unwrap();
+        let (reader, writer) = stream.into_split();
+        let state = Arc::new(NodeState::new(node_id, None));
+        let changes = watch::channel(()).0;
+        let reader = tokio::spawn(read_control(
+            Arc::clone(&state),
+            BufReader::new(reader),
+            changes.clone(),
+        ));
+        let coordinator = TestCoordinator {
+            started: BTreeSet::from([node_id.to_string()]),
+            processes: HashMap::new(),
+            binary_path: PathBuf::new(),
+            links: HashMap::from([(
+                node_id.into(),
+                ControlLink {
+                    writer: BufWriter::new(writer),
+                    reader,
+                },
+            )]),
+            nodes: BTreeMap::from([(node_id.into(), state)]),
+            changes,
+            next_request_id: AtomicU64::new(7),
+            control_listener,
+            worker_threads: HashMap::new(),
+            shared: None,
+        };
+        (coordinator, peer)
+    }
+
+    #[tokio::test]
+    async fn unresponsive_node_is_an_explicit_timeout() {
+        let (mut coordinator, _peer) = control_pair("node").await;
+        let response = coordinator
+            .send_command_fire("node", NodeCommand::SnapshotPools)
+            .await;
+        let error = match coordinator
+            .recv_response_with_timeout("node", response, Duration::from_millis(10))
+            .await
+        {
+            NodeResponse::Error { message } => message,
+            other => panic!("expected a timeout, got {other:?}"),
+        };
+        assert!(
+            error.starts_with("timeout waiting for response from node"),
+            "{error}"
+        );
+        assert!(error.contains("diagnostics:"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn response_must_match_the_pending_request() {
+        let (mut coordinator, mut peer) = control_pair("node").await;
+        let response = coordinator
+            .send_command_fire("node", NodeCommand::SnapshotPools)
+            .await;
+        write_envelope(&mut peer, &response_envelope(6, NodeResponse::DataFed))
+            .await
+            .unwrap();
+        let response = coordinator
+            .recv_response_with_timeout("node", response, Duration::from_secs(1))
+            .await;
+        let error = match response {
+            NodeResponse::Error { message } => message,
+            other => panic!("expected a protocol error, got {other:?}"),
+        };
+        assert!(error.contains("response to unknown request 6"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn completion_collects_every_surviving_nodes_failure() {
+        let (mut coordinator, _peer) = control_pair("node").await;
+        let (mut second, _second_peer) = control_pair("other").await;
+        coordinator.started.insert("other".into());
+        coordinator
+            .links
+            .insert("other".into(), second.links.remove("other").unwrap());
+        coordinator
+            .nodes
+            .insert("other".into(), second.nodes.remove("other").unwrap());
+        for node in ["node", "other"] {
+            coordinator.nodes[node]
+                .deliver(event_envelope(NodeEvent::DataflowCompleted {
+                    dataflow_id: "flow".into(),
+                    success: false,
+                    error: Some("Transport error: peer disconnected".into()),
+                }))
+                .unwrap();
+        }
+        let outcomes = coordinator
+            .wait_for_outcomes("flow", &["node", "other"], Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes["node"],
+            Outcome::Err("Transport error: peer disconnected".into())
+        );
+        assert_eq!(
+            outcomes["other"],
+            Outcome::Err("Transport error: peer disconnected".into())
+        );
+        assert!(coordinator.nodes.values().all(|node| node
+            .control
+            .lock()
+            .unwrap()
+            .pending
+            .is_empty()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn drop_kills_and_reaps_children_including_during_unwind() {
+        for unwind in [false, true] {
+            let (mut coordinator, _peer) = control_pair("node").await;
+            let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+            let pid = child.id().unwrap();
+            assert!(child.try_wait().unwrap().is_none());
+            coordinator.processes.insert("node".into(), child);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _coordinator = coordinator;
+                assert!(!unwind, "exercise coordinator cleanup during panic");
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert!(
+                !Path::new("/proc").join(pid.to_string()).exists(),
+                "child {pid} is still running or unreaped"
+            );
+        }
+    }
 }

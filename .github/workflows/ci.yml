@@ -157,6 +157,10 @@ jobs:
   integration:
     name: Multi-process harness
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INSTANCY_TRACE_DIR: ${{ github.workspace }}/integration-traces
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (rust-toolchain.toml)
@@ -171,7 +175,19 @@ jobs:
       - name: Clippy (harness)
         run: cargo clippy -p instancy-integration --all-targets -- -D warnings
       - name: Multi-process tests
-        run: cargo nextest run -p instancy-integration --profile ci --no-tests fail
+        run: |
+          set -o pipefail
+          cargo nextest run -p instancy-integration --profile ci --no-tests fail 2>&1 | tee integration-tests.log
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-process-diagnostics
+          path: |
+            integration-tests.log
+            integration-traces
+          if-no-files-found: ignore
+          retention-days: 14
 
   conformance:
     name: Full conformance matrix
